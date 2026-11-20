@@ -1,6 +1,6 @@
 # Patvero Appraisals: build specification
 
-Status: scope approved 2026-11-20; Phase 0 is in progress. Nothing else in this document is built yet.
+Status: scope approved 2026-11-20; Phase 0 is in progress. Nothing else in this document is built yet. Revised the same day after an independent review (`appraisals-review-20261120.md`); section 23 lists what changed.
 
 Appraisals is a staff performance product inside Patvero: goals, review cycles, 360 feedback, calibration, development plans and signed records. Its distinguishing feature is that a review starts from evidence Patvero already holds (tasks, meeting commitments, notes, training, attendance) instead of a blank form.
 
@@ -34,7 +34,8 @@ These hold in every phase. Code review should reject a change that breaks one.
 - **Calibration changes carry a reason.** A rating cannot change in calibration without a non-empty reason and the acting user.
 - **Anonymous feedback stays anonymous.** Reviewer identity for anonymous feedback is stored encrypted and is never returned by any API, including to appraisal admins. Results are withheld when fewer than three anonymous responses exist.
 - **The system never sets pay.** Compensation guidelines suggest a range; a named person enters every figure and a named person approves it. Pay figures are never sent to an AI model.
-- **Turning the feature off never deletes data.** Flags and plan downgrades hide the product and stop automation; records stay and remain exportable.
+- **Turning the feature off never deletes data, and never locks people out of it.** Flags and plan downgrades hide the product and stop product automation. Records stay, retention and legal holds keep running, and the retained-data path in section 12 lets authorised people read and export what is held without an active plan or flag.
+- **A timeout is never recorded as a person's action.** A review nobody acknowledged is closed as unacknowledged; an approval nobody gave is escalated, not assumed.
 
 ## 3. What already exists
 
@@ -51,7 +52,7 @@ Verified in the code on 2026-11-20.
 | Field encryption | AES envelope with a versioned format | `src/care/care-field-encryption.service.ts` |
 | Background jobs | BullMQ queues, a notification processor, an outbox publisher, `@nestjs/schedule` | `src/jobs/` |
 | Notifications | In-app, email delivery, preferences, dead letters | `in_app_notifications`, `notification_deliveries`, `notification_preferences` |
-| E-signature | Document signers, fields and a document audit trail | `workspace_document_signers`, `workspace_document_audit_events` |
+| E-signature | Document signers, fields and a document audit trail. Not used for review sign-off or pay letters, which the appraisals module handles itself (section 12) | `workspace_document_signers`, `workspace_document_audit_events` |
 | AI calls | Direct OpenAI Responses API calls with a per-feature model setting and a runs table | `src/documents/document-intelligence.service.ts`, `src/meeting-memory/` |
 | Evidence sources | `project_tasks` with `project_task_assignees`, `workspace_action_items`, `note_action_items`, `workspace_document_signers`, `care_training_records`, `care_certifications`, `care_shifts` | `src/database/schema.ts` |
 | Web gating | `feature` on each navigation item, `FeatureUpgrade`, `PlanAccessNotice`, `entitlement-context` | `src/components/app/` |
@@ -146,14 +147,16 @@ Evaluation order, first match wins:
 Rules:
 
 - **Bucket by workspace, never by user.** Everyone in a workspace sees the same product; an appraisal cycle cannot half-exist.
+- **The plan is the workspace's plan.** Rule 8 uses the workspace's own subscription only. `SubscriptionService.requireActive(userId, workspaceId)` also accepts the requesting user's personal subscription, so two members of one workspace can resolve to different plans; the evaluator must not call it. Add `SubscriptionService.workspacePlan(workspaceId)`, which reads only subscriptions owned by the workspace, takes no user, and is what background jobs use too. Whether a member's personal plan lets them do something is the plan gate's business and never changes whether a release flag is on.
 - **The hash is stable.** A workspace that is in at 10% stays in at 25%.
-- **Cache for 30 seconds in Redis**, keyed by flag key, and delete the cache entry from `flagAction` and `updateFlag` so a kill takes effect at once on the instance that handled it and within 30 seconds elsewhere.
+- **Cache for 30 seconds in Redis**, keyed by flag key, invalidated from `flagAction` and `updateFlag`. New evaluations see a kill at once on the instance that handled it and within 30 seconds elsewhere.
+- **A slow read can never undo a kill.** Each flag has a generation counter in Redis. A cache fill reads the generation before it queries the database and writes only if the generation is unchanged, in one atomic compare-and-set; invalidation increments the generation. The cached value also carries the row's `version`, and a fill never replaces a newer version with an older one. If Redis is unavailable the evaluator reads the database directly without caching.
 - **Fail closed.** If the flag lookup throws, the feature is off.
 - `targeting` is free-form JSON today. This spec fixes its shape to `{ allowWorkspaceIds?: string[]; denyWorkspaceIds?: string[]; planCodes?: string[] }` and validates it in `AdminFeatureFlagDto`.
 
-Use `@RequiresFeatureFlag('appraisals.core')` on controllers, enforced by a guard that runs after `AuthenticationGuard`. A flag that is off returns 404, not 403, so an unreleased product is not discoverable.
+Use `@RequiresFeatureFlag('appraisals.goals')` (a flag key from 5.3, never a plan code) on controllers, enforced by a guard that runs after `AuthenticationGuard`. The decorator's argument is typed to the flag catalog and the module refuses to start if a controller names a key that is not in it. A flag that is off returns 404, not 403, so an unreleased product is not discoverable. Section 5.5 lists the plan code and flag key for every area.
 
-Expose `GET /api/v1/feature-flags` returning the evaluated map for the current workspace, limited to an allow-list of client-visible keys. The web app reads it once per session into a context next to `entitlement-context`, and navigation items gain an optional `flag` beside `feature`.
+Expose `GET /api/v1/feature-flags` returning the evaluated map for the current workspace, limited to an allow-list of client-visible keys. The web app holds it in a context next to `entitlement-context` and refreshes it when the workspace changes, when the tab regains focus, and every 30 seconds while the tab is visible. Each request carries a sequence number and a response older than the latest applied one is discarded. Navigation items gain an optional `flag` beside `feature`.
 
 ### 5.3 Flag keys
 
@@ -167,10 +170,11 @@ Expose `GET /api/v1/feature-flags` returning the evaluated map for the current w
 | `appraisals.ai_drafts` | `appraisals.evidence` | AI drafting |
 | `appraisals.calibration` | `appraisals.reviews` | Calibration sessions, 9-box |
 | `appraisals.fairness` | `appraisals.reviews` | Fairness checks |
+| `appraisals.development` | `appraisals.reviews` | Development plans; succession views |
 | `appraisals.analytics` | `appraisals.reviews` | Analytics, exports, API |
 | `appraisals.compensation` | `appraisals.calibration` | Pay bands, pay cycles, recommendations, approvals and letters (Phase 4) |
 
-Seed all ten as `draft`, `enabled: false`, 0%.
+Seed all eleven as `draft`, `enabled: false`, 0%.
 
 ### 5.4 Rollout stages
 
@@ -182,7 +186,30 @@ Seed all ten as `draft`, `enabled: false`, 0%.
 | 3 Percentage | 10%, then 25%, then 50% of eligible plans, at least a week apart | Error rate and job failure rate inside `healthThresholds` |
 | 4 General availability | 100%; flags stay in place as kill switches | Two release cycles with no rollback |
 
-A kill stops new work: routes return 404 and the automation worker skips jobs for affected workspaces. It does not cancel a cycle. When the flag returns, deadlines that passed while it was off are extended by the length of the outage.
+A kill stops new work: product routes return 404 and product automation skips jobs for affected workspaces. It does not cancel a cycle, and it does not touch the retained-data path, retention or legal holds (section 12).
+
+Each period a flag is off for a workspace with an open cycle is stored in `appraisal_pause_intervals` (`workspace_id`, `flag_key`, `started_at`, `ended_at`, `applied_to_cycle_ids`). When the flag returns, deadlines that fell inside the interval are extended by its length exactly once: the extension is applied per cycle and recorded on the interval, so a retried job cannot extend twice, and reminders scheduled for the old dates are discarded by comparing their deadline generation with the cycle's current one.
+
+### 5.5 Gates by area
+
+Every endpoint and job has exactly one row here. Both columns must pass.
+
+| Area | Plan code | Flag key |
+|---|---|---|
+| Organisation structure | `appraisals.core` | `appraisals` |
+| Goals and check-ins | `appraisals.core` | `appraisals.goals` |
+| Frameworks, templates, cycles, reviews, sign-off | `appraisals.core` | `appraisals.reviews` |
+| Development plans | `appraisals.core` | `appraisals.development` |
+| Succession | `appraisals.advanced` | `appraisals.development` |
+| 360 feedback | `appraisals.advanced` | `appraisals.feedback360` |
+| Evidence | `appraisals.advanced` | `appraisals.evidence` |
+| AI drafting | `appraisals.advanced` | `appraisals.ai_drafts` |
+| Calibration | `appraisals.advanced` | `appraisals.calibration` |
+| Fairness checks | `appraisals.advanced` | `appraisals.fairness` |
+| Compensation | `appraisals.advanced` | `appraisals.compensation` |
+| Analytics, exports | `appraisals.advanced` | `appraisals.analytics` |
+| Retained-data read and export (section 12) | none | none |
+| External feedback by invitation token | the inviting workspace's gates, checked server-side | `appraisals.feedback360` |
 
 ## 6. Permissions
 
@@ -204,17 +231,36 @@ Workspace `owner` gets `appraisal.admin` by default and nothing else. The owner 
 
 ### 6.2 Relationship access
 
-Most access comes from who you are to the person, resolved from `org_reporting_lines` as of the review's period:
+Most access comes from who you are to the person. It is resolved from two things only: the managers recorded on the review itself, and the live reporting chain above the review's current manager.
 
-| Relationship to the subject | Can |
-|---|---|
-| Self | Read own published review, own goals, own evidence, own development plan. Write own self-review and acknowledgement |
-| Direct manager | Read and write the manager review. Read the subject's goals, evidence and non-anonymous feedback |
-| Manager's manager and above | Read the review after the manager submits it |
-| Feedback reviewer | Write their own feedback response only. Cannot read anything else |
-| Calibration participant | Read ratings and summaries for people in the session |
+- **Current manager.** `appraisal_reviews.manager_user_id` is the person operating the review now. It is set at launch from the reporting line on the launch date and changes only through a recorded transfer.
+- **Manager history.** `appraisal_review_manager_history` holds every manager the review has had, with dates and the handover note. It is append-only.
+- **Upper chain.** People above the current manager, read from `org_reporting_lines` as it stands today.
+- **No retroactive access.** Access is never derived by asking "who managed this person during the review period". Editing or backdating the organisation structure therefore cannot open an old review to anyone. Only a transfer recorded on the review, or an explicit permission, changes who can read it.
+- **After a transfer** the outgoing manager keeps read access to the text they wrote and their handover note, and loses the rest. Their chain loses access unless it is also the new manager's chain.
+- **Leavers and inactive members** lose all access when their membership stops being active, including to reviews they wrote.
 
-`AppraisalAccessService.assertCanRead(principal, reviewId)` is the single entry point. Every controller method calls it or its write equivalent; there is no direct table read in a controller.
+Access is granted per projection, not per review. A person allowed one view is not thereby allowed another:
+
+| Projection | Contains | Who |
+|---|---|---|
+| Own self-review draft | The subject's own responses, in any state | The subject only |
+| Manager draft | The manager's responses before submission | The current manager only |
+| Submitted self-review | The subject's submitted responses | Current manager; upper chain once the manager has submitted |
+| Submitted manager review | Manager responses, ratings, cited evidence | Upper chain; holders of `appraisal.review.read_all` |
+| Published employee view | The shared review as released, with cited evidence | The subject; current manager; upper chain; `appraisal.review.read_all` |
+| Calibration summary | Ratings, the manager's summary paragraph, goal attainment. No full text, evidence or feedback | Participants of that calibration session |
+| Feedback response | One reviewer's own answers | That reviewer only, until submitted |
+| Feedback results | Released, aggregated feedback (section 7.5) | Current manager; the subject if the cycle shares it |
+| Evidence feed | A person's evidence items | The subject; current manager |
+| Pay worksheet | Section 14 | Section 14 |
+
+Rules:
+
+- `AppraisalAccessService` exposes one method per projection (`assertCanReadManagerDraft`, `assertCanReadCalibrationSummary`, and so on) plus the matching write checks. There is no general `assertCanRead(reviewId)`.
+- Each projection has its own response type built by the service. Controllers never return a table row.
+- Lists, counts, search, PDFs, exports and the input assembled for AI all go through the same projection methods. A count is an access decision too: "3 reviews awaiting you" must not reveal reviews the caller cannot open.
+- **No shortcuts.** Workspace `owner`, `admin` and wildcard permissions grant nothing here. Care's access helper has owner and wildcard read shortcuts; they must not be copied.
 
 ## 7. Data model
 
@@ -261,23 +307,49 @@ Goal progress is the weighted mean of its key results, recomputed on check-in. A
 | Table | Key columns |
 |---|---|
 | `appraisal_cycles` | `workspace_id`, `name`, `kind` (`annual`, `mid_year`, `quarterly`, `probation`, `project_end`, `ad_hoc`), `template_id`, `template_version`, `period_start`, `period_end`, `status`, `stages` (jsonb: stage key, opens, closes), `population` (jsonb: unit ids, exclusions, minimum tenure), `settings` |
-| `appraisal_reviews` | `cycle_id`, `workspace_id`, `subject_user_id`, `manager_user_id` (snapshotted at launch), `job_profile_id` (snapshotted), `status`, `overall_rating`, `calibrated_rating`, `published_at`, `acknowledged_at` |
+| `appraisal_reviews` | `cycle_id`, `workspace_id`, `subject_user_id`, `manager_user_id` (current; set at launch, changed only by transfer), `job_profile_id` (snapshotted), `status`, `overall_rating`, `calibrated_rating`, `published_version_id`, `published_at`, `first_viewed_by_subject_at`, `acknowledged_at`, `closed_reason` |
+| `appraisal_review_manager_history` | `review_id`, `manager_user_id`, `from_at`, `to_at`, `handover_note_ciphertext`, `transferred_by` |
+| `appraisal_review_versions` | `review_id`, `version`, `content_ciphertext` (the full review as shared), `content_hash`, `created_by`, `reason` (`published`, `amended`) |
+| `appraisal_review_statements` | `review_version_id`, `section_key`, `position`, `text_ciphertext` |
+| `appraisal_statement_citations` | `statement_id`, `evidence_item_id`, `evidence_snapshot_ciphertext`, `evidence_hash` |
 | `appraisal_review_responses` | `review_id`, `author_user_id`, `author_role` (`self`, `manager`), `section_key`, `item_key`, `rating`, `body_ciphertext`, `status` (`draft`, `submitted`) |
-| `appraisal_review_amendments` | `review_id`, `author_user_id`, `reason`, `before_state`, `after_state` |
-| `appraisal_signoffs` | `review_id`, `signer_user_id`, `role` (`subject`, `manager`, `second_line`), `signed_at`, `ip_hash`, `comment_ciphertext`, `disagrees` |
+| `appraisal_review_amendments` | `review_id`, `author_user_id`, `reason_ciphertext`, `from_version_id`, `to_version_id` |
+| `appraisal_signoffs` | `review_id`, `review_version_id`, `content_hash`, `signer_user_id`, `role` (`subject`, `manager`, `second_line`), `signed_at`, `ip_hash`, `comment_ciphertext`, `disagrees` |
 | `appraisal_appeals` | `review_id`, `raised_by_user_id`, `grounds_ciphertext`, `status`, `resolver_user_id`, `outcome` |
 
-Free-text review bodies, sign-off comments and appeal grounds are encrypted with the same envelope design as `CareFieldEncryptionService`, extracted to a shared `src/common/field-encryption.service.ts` in Phase 0 so both modules use one implementation.
+A published review is an immutable version. Publishing copies the review into `appraisal_review_versions` with a content hash, splits it into statements, and stores each citation with a snapshot and hash of the evidence as it was. Amending creates a new version; nothing is edited in place. Sign-offs record the version and hash they signed. The `appraisal_reviews` row holds only workflow state.
+
+**Encryption.** Review bodies, versions, statements, citation snapshots, handover notes, amendment reasons, sign-off comments and appeal grounds are all encrypted at field level. None of that content is ever copied into audit metadata, which holds identifiers and hashes only.
+
+The encryption service is shared from `src/common/field-encryption.service.ts` (Phase 0), under these constraints:
+
+- Care's existing ciphertext is format `v1`: AES-GCM with a format prefix, one key derived from `RECORDS_FIELD_ENCRYPTION_KEY`, no key identifier. The shared service must keep decrypting `v1` exactly as today, and Care keeps writing `v1` until a separate, planned migration. Care's tests pass unchanged.
+- Appraisals writes a new format `v2`: the ciphertext carries a key identifier, and the purpose, workspace id and record id are bound in as additional authenticated data, so a value copied to another record or workspace fails to decrypt.
+- `v2` keys come from a keyring (current key plus retired keys for reading). Rotation is tested with old and new ciphertext readable side by side.
 
 ### 7.5 Feedback (Phase 2)
 
-| Table | Key columns |
-|---|---|
-| `appraisal_feedback_requests` | `review_id`, `reviewer_user_id` or `external_email`, `relationship` (`peer`, `direct_report`, `cross_team`, `external`), `nominated_by`, `approved_by`, `status`, `due_at`, `anonymous` |
-| `appraisal_feedback_responses` | `request_id`, `reviewer_identity_ciphertext`, `answers_ciphertext`, `submitted_at` |
-| `appraisal_feedback_external_tokens` | `request_id`, `token_hash`, `expires_at`, `used_at` |
+Two separate concerns that must never be joinable: who was asked, and what was said.
 
-For anonymous requests, the response row carries no reviewer column in the clear, and `submitted_at` is rounded to the day so timing cannot identify the author.
+| Table | Key columns | Purpose |
+|---|---|---|
+| `appraisal_feedback_invitations` | `review_id`, `reviewer_user_id` or `external_email_ciphertext`, `relationship` (`peer`, `direct_report`, `cross_team`, `external`), `nominated_by`, `approved_by`, `status`, `due_at`, `anonymous`, `completed` (boolean) | Administration: nominate, approve, remind, track completion |
+| `appraisal_feedback_drafts` | `invitation_id`, `answers_ciphertext` | A reviewer's unsent draft. Deleted on submission |
+| `appraisal_feedback_responses` | `review_id`, `relationship_bucket`, `answers_ciphertext`, `attributed_reviewer_user_id` (null when anonymous) | Submitted answers |
+| `appraisal_feedback_releases` | `review_id`, `released_at`, `released_by`, `buckets` (jsonb: bucket, response count) | One row when results are released |
+| `appraisal_feedback_external_tokens` | `invitation_id`, `token_hash`, `expires_at`, `revoked_at`, `used_at` | External reviewers |
+
+Anonymous feedback:
+
+- **No link from a response to an invitation.** An anonymous response row has no invitation id, no reviewer id, no timestamp and no sequence that reveals order: the primary key is a random uuid and the table has no `created_at`. Submission inserts the response, sets `completed` on the invitation and deletes the draft in one transaction, so there is nothing to join afterwards.
+- **A submitted anonymous response cannot be edited or withdrawn,** because finding it again would require a link. The reviewer is told this before submitting.
+- **Results are released once, together.** Nothing is visible until the feedback stage closes. Then all responses for the review are released in one step, in random order. There is no incremental or per-response release.
+- **Minimum cohort per released bucket.** Every bucket shown (a relationship group, a question, any filter) needs at least three responses. Smaller buckets are merged into a single "other" bucket; if that is still under three, those responses are withheld and counted only in the completion figure. The API offers no filter that can cut a bucket below three, so results cannot be differenced.
+- **Completion is tracked apart from answers.** Managers and admins see who has and has not completed, as a status with no time. Completion times are not stored at finer than "completed".
+- **Audit events for anonymous submission** record that a response was submitted for the review, with no actor.
+- **What is not promised.** Writing style and specific examples can identify an author. The form says so, and anonymity is described to reviewers as "your name is not attached", not as a guarantee.
+
+External reviewers do not have a Patvero session. They use a separate route authenticated only by the invitation token: the server resolves workspace, review and invitation from the token hash and ignores any identifier in the URL or body. The route shows the questions and the subject's name and role, nothing from the review. It supports saving a draft, enforces expiry, revocation and rate limits, and submits atomically.
 
 ### 7.6 Evidence (Phase 2)
 
@@ -289,15 +361,17 @@ For anonymous requests, the response row carries no reviewer column in the clear
 
 Unique on (`workspace_id`, `source`, `source_entity_type`, `source_entity_id`, `subject_user_id`) so collectors are idempotent.
 
+An evidence item cited by a published review is not needed afterwards: the citation holds its own snapshot and hash (section 7.4). Deleting or correcting an item therefore never rewrites a published record.
+
 ### 7.7 AI, calibration, fairness (Phase 3)
 
 | Table | Key columns |
 |---|---|
-| `appraisal_ai_runs` | `workspace_id`, `review_id`, `requested_by`, `model`, `prompt_version`, `input_evidence_ids`, `status`, `output` (jsonb), `tokens_in`, `tokens_out`, `accepted_sentence_count`, `discarded_sentence_count` |
+| `appraisal_ai_runs` | `workspace_id`, `review_id`, `requested_by`, `model`, `prompt_version`, `input_evidence_ids`, `input_digest`, `status`, `output_ciphertext`, `tokens_in`, `tokens_out`, `accepted_sentence_count`, `discarded_sentence_count` |
 | `appraisal_calibration_sessions` | `workspace_id`, `cycle_id`, `name`, `unit_ids`, `facilitator_user_id`, `status`, `target_distribution` (jsonb, optional guidance) |
 | `appraisal_calibration_participants` | `session_id`, `user_id` |
 | `appraisal_calibration_changes` | `session_id`, `review_id`, `from_rating`, `to_rating`, `reason`, `changed_by`, `created_at` |
-| `appraisal_fairness_findings` | `workspace_id`, `cycle_id`, `review_id`, `kind`, `severity`, `detail` (jsonb), `status` (`open`, `acknowledged`, `resolved`), `resolved_by`, `resolution_note` |
+| `appraisal_fairness_findings` | `workspace_id`, `cycle_id`, `review_id`, `kind`, `severity`, `detail_ciphertext`, `status` (`open`, `acknowledged`, `resolved`), `resolved_by`, `resolution_note_ciphertext` |
 
 `appraisal_calibration_changes` is append-only at the database layer: a trigger rejects update and delete, as the booking ledger does.
 
@@ -312,20 +386,23 @@ Unique on (`workspace_id`, `source`, `source_entity_type`, `source_entity_id`, `
 
 ### 7.9 Compensation (Phase 4)
 
-Defined in section 14: `appraisal_pay_settings`, `appraisal_pay_bands`, `appraisal_pay_records`, `appraisal_pay_cycles`, `appraisal_pay_budgets`, `appraisal_pay_guidelines`, `appraisal_pay_recommendations`, `appraisal_approver_groups`, `appraisal_approver_group_members`, `appraisal_pay_approval_policies`, `appraisal_pay_approval_steps`, `appraisal_pay_approvals`, `appraisal_pay_letters`.
+Defined in section 14: `appraisal_pay_settings`, `appraisal_pay_bands`, `appraisal_pay_records`, `appraisal_pay_cycles`, `appraisal_pay_budgets`, `appraisal_pay_guidelines`, `appraisal_pay_recommendations`, `appraisal_pay_recommendation_revisions`, `appraisal_pay_budget_reservations`, `appraisal_pay_approval_runs`, `appraisal_approver_groups`, `appraisal_approver_group_members`, `appraisal_pay_approval_policies`, `appraisal_pay_approval_steps`, `appraisal_pay_approvals`, `appraisal_pay_letters`.
 
 ## 8. State machines
 
 **Cycle:** `draft` → `scheduled` → `open` → `calibrating` → `publishing` → `closed`. Also `cancelled` from any state before `publishing`.
 
-**Review:** `not_started` → `self_in_progress` → `self_submitted` → `manager_in_progress` → `manager_submitted` → `in_calibration` → `ready_to_share` → `shared` → `acknowledged`. Also `appealed` from `shared` or `acknowledged`, returning to `shared` when resolved.
+**Review:** `not_started` → `self_in_progress` → `self_submitted` → `manager_in_progress` → `manager_submitted` → (`in_calibration` →) `ready_to_share` → `shared` → `acknowledged` or `closed_unacknowledged`. Also `appealed` from `shared`, `acknowledged` or `closed_unacknowledged`, returning to `shared` when resolved.
 
 Rules:
 
 - A manager can start before the self-review is submitted, but cannot read the self-review until it is, and cannot submit until either it is submitted or the self-review stage has closed.
+- **Calibration is optional per cycle.** A cycle has `calibration_enabled`, which can be true only when the workspace has the `appraisals.advanced` plan and the `appraisals.calibration` flag when the cycle launches. Without it, `manager_submitted` goes straight to `ready_to_share`. This is the normal path for Business workspaces and for every Phase 1 cycle, and the cycle state `calibrating` is skipped the same way.
+- If calibration becomes unavailable mid-cycle (a downgrade or a kill), reviews already `in_calibration` stay there. An appraisal admin then chooses, per cycle, to wait for it to return or to release them to `ready_to_share` with their pre-calibration ratings; the choice is audited. Reviews are never left with no way forward.
 - `shared` requires a manager sign-off. If the cycle setting `require_second_line` is on, it also requires a second-line sign-off.
-- If the subject does not acknowledge within the configured window (default 14 days), the review moves to `acknowledged` with `acknowledged_by_timeout` set. Acknowledgement means "I have seen this", not "I agree"; `disagrees` and a comment are captured separately.
-- When a subject's manager changes mid-cycle, the outgoing manager is asked for a handover note and the review transfers. Both names stay on the record.
+- Acknowledgement is something only the subject can do. It means "I have seen this", not "I agree"; `disagrees` and a comment are captured separately. Opening the shared review records `first_viewed_by_subject_at`, which is a different fact from acknowledging it.
+- If the subject does not acknowledge within the configured window (default 14 days), the review moves to `closed_unacknowledged` with `closed_reason` set to `acknowledgement_window_elapsed`. The PDF, the record and analytics show it as "not acknowledged", with whether and when it was viewed. It is never shown or counted as acknowledged. The subject can still acknowledge later, which moves it to `acknowledged`.
+- When a subject's manager changes mid-cycle, an appraisal admin or the outgoing manager's manager transfers the review. The outgoing manager is asked for a handover note. The transfer closes one row and opens another in `appraisal_review_manager_history`, and access follows section 6.2. A reporting-line change alone does not transfer a review; the transfer is an explicit, audited step so a backdated organisation edit cannot move confidential reviews.
 - When a subject leaves the workspace, the review is frozen in its current state and kept under the retention rule.
 
 **Feedback request:** `nominated` → `approved` → `sent` → `submitted`, or `declined`, or `expired`.
@@ -365,6 +442,15 @@ Uses the existing OpenAI integration pattern, with its own setting `APPRAISAL_AI
 
 **Never sent:** anonymous feedback, protected characteristics, compensation, health or absence reasons, anything from another person's review.
 
+**Input boundary.** Replacing names with placeholders does not make free text safe, so the request is built from an allow-list, not by filtering a larger object:
+
+- The input is a typed object (`AppraisalAiInput`) with a fixed set of fields. It is assembled only from projections the requesting manager is authorised to read (section 6.2), after source filtering. Nothing else can be added to the request.
+- Evidence enters as its structured fields (title, dates, metrics, template-built summary), which the collectors wrote. Raw artefact bodies, document contents, task descriptions and comments are not included.
+- Free text written by people (the self-review, manual evidence, goal descriptions) passes a screen for pay figures, health and absence terms, and names or identifiers of anyone other than the subject. A passage that trips the screen is left out and the manager is told that part was excluded; it is not sent redacted-in-place.
+- Evidence flagged as wrong by the subject, hidden, or deleted is excluded.
+- All artefact text is passed as data in a delimited block. The system prompt states that nothing inside it is an instruction, and the output schema gives the model no way to act on one.
+- `input_digest` on the run records a hash of exactly what was sent.
+
 **Output**, validated against a JSON schema:
 
 ```json
@@ -374,7 +460,7 @@ Uses the existing OpenAI integration pattern, with its own setting `APPRAISAL_AI
 
 **Guardrails:**
 
-- A sentence with no valid `evidenceIds` is discarded.
+- A sentence is kept only if every id in `evidenceIds` is in the set actually sent in that run. An id that is well-formed but was not in the input (another person's, another workspace's, another period's, or invented) discards the sentence. A sentence with no ids is discarded.
 - Sentences are checked against a list of loaded or personality-based wording (section 11) before display.
 - The draft appears in a side panel. The manager inserts sentences individually; nothing is inserted automatically, and a review cannot be submitted with un-edited AI text unless the manager ticks "I have read and stand by this".
 - The model never sees or proposes a rating.
@@ -407,11 +493,19 @@ Limits: 20 runs per manager per day, 3 per review section, enforced server-side.
 
 ## 12. Sign-off, records and retention
 
-- Sign-off records the signer, time, a hash of the review content at signing and a hash of the IP address.
-- On `acknowledged`, a PDF is rendered and stored as a workspace document in a restricted "Appraisals" folder that inherits review permissions, with `workspace_document_audit_events` covering later access.
+- Sign-off records the signer, time, the review version signed and its content hash, and a hash of the IP address.
+- When a review is shared, a PDF of that version is rendered. **It is not a workspace document.** The documents module decides access by "private to the owner" or "visible to the workspace" (`documents.service.ts`), which cannot express "the subject, their manager chain and authorised HR", and a folder name protects nothing. Review PDFs and pay letters are stored by the appraisals module under their own storage prefix and served only by appraisal endpoints, which run the projection check from section 6.2 on every request. They never appear in the document library, document search, document intelligence, lifecycle lists or shared links, and there is no long-lived download URL: each download is a short-lived signed URL issued after a fresh access check.
 - Retention is set per workspace (default 6 years after the review closes, then deletion; anonymised aggregates are kept). A legal hold from the admin console suspends deletion.
 - Export: a subject can download everything held about them (reviews, goals, evidence, non-anonymous feedback) as a ZIP. This covers data-access requests.
-- Deletion requests remove evidence and drafts at once, and published reviews at the end of retention unless law requires earlier.
+- Deletion requests are resolved in this order: a legal hold blocks deletion; otherwise drafts and uncited evidence are removed at once; published review versions and their citation snapshots are kept to the end of retention unless law requires earlier. The requester is told which applied.
+
+**Retained-data path.** Holding data creates obligations that do not depend on the customer paying or on a flag being on. These endpoints and jobs have no plan gate and no flag gate:
+
+- `GET /appraisals/retained/me` and `POST /appraisals/retained/me/export`: a person reads and exports what is held about them.
+- `GET /appraisals/retained/reviews` and `POST /appraisals/retained/export`: holders of `appraisal.review.read_all` read and export published records for the workspace.
+- Retention deletion, legal holds and deletion requests keep running.
+
+They are read-only, show published versions only (no drafts, no workflow actions), and still enforce identity, the projection rules, anonymous-feedback protection and auditing. They stay available for the retention period after a downgrade, a kill, or the product being withdrawn.
 
 ## 13. Automation
 
@@ -430,7 +524,7 @@ New queue `APPRAISAL_AUTOMATION_QUEUE = 'appraisal-automation'` registered in th
 
 **Review meeting link.** "Schedule the conversation" on a review creates a normal Patvero meeting with both people, tagged with the review id. When meeting memory produces `meeting_action_proposals` for a tagged meeting, they appear on the review as proposed goals and development actions. They become real only when the subject or manager accepts each one.
 
-Every job checks the master flag and plan gate for its workspace first and exits quietly when either is off.
+At execution time, not only when it was queued, every product job rechecks the gates for its own area from section 5.5 (its module flag with prerequisites, and its plan code), and evidence jobs also recheck that the workspace's consent and the specific source are still on. A job that fails a check exits without effect and is not retried. Retention, legal-hold and deletion jobs are not product automation and run regardless (section 12).
 
 ## 14. Compensation (Phase 4, in the first release)
 
@@ -447,9 +541,11 @@ Out: equity or share grants, benefits, commission plans, currency conversion (ea
 ### 14.2 Rules
 
 - **Money is an integer in the currency's minor unit**, with an ISO currency code beside it. No floating-point arithmetic. Percentages are stored as basis points.
-- **Pay amounts are encrypted at field level** and never appear in logs, notifications, search, analytics events, exports other than the payroll export, or AI requests.
+- **Pay amounts are encrypted at field level** and never appear in logs, notifications, search, analytics events or AI requests. Figures leave the server in exactly four places, each behind its own access check: the worksheet for someone allowed amounts, an approver's queue for the items at their step, a person's own pay view and letter, and the payroll export.
 - **Who can see pay:** the employee sees their own after release. A manager sees their direct reports' pay figures only when the workspace has turned on `manager_pay_visibility` (off by default), and then only during an open pay cycle. An approver sees the figures for the recommendations waiting at their step. Holders of `appraisal.compensation.view` see all. A workspace owner or admin sees none by default.
 - **Managers still take part when visibility is off.** Their worksheet shows each report's calibrated rating, a band position label (below, near or above the midpoint) and the guideline range as a percentage; they recommend a percentage and never see an amount. The budget meter shows the share of budget used, not a sum.
+- **Off means the server does not send amounts.** The percentage-only worksheet is a separate response type with no amount fields; it is not the full response with fields hidden. Error messages, validation text, export rows and tooltips for that manager carry no amounts either. Masking in the interface is a courtesy on top of this, never the control.
+- **One calculation basis.** A percentage applies to annualised base pay at full-time equivalent, as recorded in the pay record current when the recommendation revision was created. The revision stores the base, the percentage, the rounding rule and the resulting amount, so the figure cannot drift between submission and release.
 - **Guidelines advise; people decide.** The worksheet shows a suggested range. The manager enters the figure.
 - **Outside the guideline needs a written reason.** Over budget cannot be submitted; the budget owner must raise the budget or the manager must rebalance.
 - **Approvals are append-only.** A trigger rejects update and delete on `appraisal_pay_approvals`.
@@ -464,18 +560,28 @@ Out: equity or share grants, benefits, commission plans, currency conversion (ea
 | `appraisal_pay_settings` | `workspace_id` (unique), `manager_pay_visibility` (boolean, default false), `default_approval_policy_id`, `updated_by` | Changing either setting is an audited event and notifies compensation managers |
 | `appraisal_pay_bands` | `workspace_id`, `job_profile_id`, `location_key`, `currency`, `min_minor`, `mid_minor`, `max_minor`, `effective_from`, `effective_to` | Bands are not personal data and are stored in clear |
 | `appraisal_pay_records` | `workspace_id`, `user_id`, `effective_from`, `pay_ciphertext` (amount, currency, period), `fte_bp`, `source` (`manual`, `import`, `pay_cycle`), `created_by` | Effective-dated pay history. One row is added, never edited |
-| `appraisal_pay_cycles` | `workspace_id`, `appraisal_cycle_id`, `name`, `effective_date`, `status`, `approval_policy_id`, `approval_policy_snapshot` (jsonb), `manager_pay_visibility` (snapshotted at open), `settings` (proration rule) | Usually linked to a closed appraisal cycle; can stand alone. The policy and visibility are frozen when the cycle opens |
-| `appraisal_pay_budgets` | `pay_cycle_id`, `unit_id`, `owner_user_id`, `kind` (`merit`, `bonus`, `promotion`), `currency`, `budget_minor` | One row per unit, kind and currency |
+| `appraisal_pay_cycles` | `workspace_id`, `appraisal_cycle_id` (required), `name`, `effective_date`, `status`, `approval_policy_id`, `approval_policy_snapshot` (jsonb), `manager_pay_visibility` (as set at open), `settings` (proration and rounding rules) | Always follows an appraisal cycle in the first release. The policy is frozen when the cycle opens |
+| `appraisal_pay_budgets` | `pay_cycle_id`, `unit_id`, `owner_user_id`, `kind` (`merit`, `bonus`, `promotion`), `currency`, `budget_minor`, `reserved_minor`, `version` | One row per unit, kind and currency |
+| `appraisal_pay_budget_reservations` | `budget_id`, `recommendation_revision_id`, `amount_ciphertext`, `released_at` | One open reservation per revision and budget |
 | `appraisal_pay_guidelines` | `pay_cycle_id`, `rating_value`, `band_position` (`below_mid`, `near_mid`, `above_mid`), `min_bp`, `max_bp` | The merit matrix |
-| `appraisal_pay_recommendations` | `pay_cycle_id`, `subject_user_id`, `review_id`, `recommender_user_id`, `current_ciphertext`, `proposed_ciphertext`, `bonus_ciphertext`, `promotion_job_profile_id`, `outside_guideline`, `reason_ciphertext`, `status` | Unique on cycle and subject |
+| `appraisal_pay_recommendations` | `pay_cycle_id`, `subject_user_id`, `review_id`, `current_revision_id`, `approved_revision_id`, `status` | Unique on cycle and subject. Workflow state only; the figures live in revisions |
+| `appraisal_pay_recommendation_revisions` | `recommendation_id`, `revision`, `recommender_user_id`, `base_pay_record_id`, `base_ciphertext`, `increase_bp`, `proposed_ciphertext`, `bonus_ciphertext`, `promotion_job_profile_id`, `outside_guideline`, `reason_ciphertext`, `content_digest`, `submitted_at` | Immutable once submitted. A trigger rejects update and delete |
 | `appraisal_approver_groups` | `workspace_id`, `name`, `description`, `archived_at` | A named set of people, such as "Remuneration committee" |
 | `appraisal_approver_group_members` | `group_id`, `user_id`, `added_by` | |
 | `appraisal_pay_approval_policies` | `workspace_id`, `name`, `version`, `status` (`draft`, `published`, `retired`), `applies_to` (jsonb: unit ids, or all) | Versioned; publishing a change creates a new version |
 | `appraisal_pay_approval_steps` | `policy_id`, `position`, `name`, `approver_kind`, `approver_ref`, `required_approvals`, `condition` (jsonb), `escalate_after_days`, `escalate_to_step` | One row per step, in order. See 14.5 |
-| `appraisal_pay_approvals` | `recommendation_id`, `step_position`, `approver_user_id`, `acting_for_user_id`, `decision` (`approved`, `returned`), `comment_ciphertext`, `decided_at` | Append-only |
-| `appraisal_pay_letters` | `recommendation_id`, `document_id`, `released_at`, `first_viewed_at` | The letter is a restricted workspace document |
+| `appraisal_pay_approval_runs` | `recommendation_revision_id`, `policy_version`, `status` (`in_progress`, `approved`, `returned`, `superseded`), `started_at` | One run per submitted revision |
+| `appraisal_pay_approvals` | `approval_run_id`, `recommendation_revision_id`, `content_digest`, `step_position`, `approver_user_id`, `acting_for_user_id`, `decision` (`approved`, `returned`, `not_required`), `comment_ciphertext`, `decided_at` | Append-only |
+| `appraisal_pay_letters` | `recommendation_id`, `recommendation_revision_id`, `storage_key`, `content_hash`, `scheduled_release_at`, `released_at`, `first_viewed_at`, `superseded_by` | Stored and served by the appraisals module, never as a workspace document (section 12) |
 
-Budget totals are computed in the service after decryption, not in SQL, because proposed amounts are encrypted. A pay cycle of 5,000 people must total in under two seconds.
+**Budgets are reserved, not summed.** Checking a total and then writing separately would let two submissions each pass and together overspend. Instead:
+
+- Each budget row holds `reserved_minor` in clear (an aggregate for a unit, visible only to its owner and compensation managers) and a `version`.
+- Submitting a recommendation revision locks its budget rows (`SELECT … FOR UPDATE`, always in ascending budget id so two multi-budget submissions cannot deadlock), checks `reserved_minor + amount <= budget_minor`, writes a row in `appraisal_pay_budget_reservations` and updates `reserved_minor`, all in one transaction. If it does not fit, the submission fails with no partial effect.
+- A reservation is released in the same way when a recommendation is returned, withdrawn or superseded by a new revision, or when the person leaves the cycle.
+- Lowering a budget below what is reserved is rejected.
+- A budget is in one currency. A recommendation in another currency cannot draw on it.
+- All arithmetic is integer minor units and basis points, in the API and in workers.
 
 ### 14.4 Flow
 
@@ -484,8 +590,10 @@ Budget totals are computed in the service after decryption, not in SQL, because 
 3. **Manager worksheet.** One row per direct report: calibrated rating, position in band, the guideline range, and fields for increase, bonus and promotion. With `manager_pay_visibility` on, it also shows current pay, the compa-ratio (current pay divided by the band midpoint) and amounts; with it off, percentages and the band position label only. A meter shows budget used and remaining. New joiners are prorated by the cycle's rule.
 4. **Submit and approve.** Each recommendation passes through the steps of the cycle's approval policy in order. Any step can return it with a comment.
 5. **Pay equity check.** Before final approval the cycle shows, per job profile and level, the spread of proposed pay and increase by rating. Where the workspace holds demographic data it also shows gaps by group, in aggregate only and only for groups of ten or more. Findings are recorded like fairness findings and must be acknowledged before approval.
-6. **Release.** A letter is generated for each person as a restricted document. Release can be scheduled so letters appear after managers have had the conversation. The employee is notified that a letter is ready; the notification carries no figures.
-7. **Record and export.** On the effective date a new `appraisal_pay_records` row is written for each approved change, and a payroll export (CSV) is available to compensation managers. Each export is audited.
+6. **Release.** A letter is generated for each person from the approved revision and stored by the appraisals module (section 12). Before a scheduled release runs, it rechecks that the letter's revision is still the approved one; if not, it does nothing. Release can be scheduled so letters appear after managers have had the conversation. The employee is notified that a letter is ready; the notification carries no figures.
+7. **Record and export.** On the effective date a new `appraisal_pay_records` row is written for each approved change, and a payroll export (CSV) is available to compensation managers. Both read the approved revision, never the worksheet. Each export is audited.
+
+**Approvals bind to figures.** Every submission creates a new immutable revision and a new approval run. Each approval records the revision and its content digest. Returning a recommendation ends the run; editing and resubmitting creates a new revision and a new run that starts at step one, and marks the old run `superseded`. A decision submitted against a revision that is no longer current is rejected. Nothing approved for one figure can ever authorise another.
 
 ### 14.5 Approval policy
 
@@ -504,18 +612,19 @@ Each step names its approver in one of these ways (`approver_kind`):
 
 Step options:
 
-- **`required_approvals`** is how many people must approve at a step that resolves to more than one person. 1 means any one member; a higher number is a quorum; "all" is the group size at the time the step opens.
+- **`required_approvals`** is how many different people must approve at a step that resolves to more than one person. 1 means any one member; a higher number is a quorum; "all" is the number of eligible members when the step opens, fixed for that run. One person counts once however many members they act for, so a delegate holding three delegations is still one vote.
 - **`condition`** makes a step apply only to some recommendations, for example increases above a percentage, anything outside the guideline, promotions, or a set of units. A step whose condition is not met is recorded as "not required" rather than left blank.
-- **`escalate_after_days`** and **`escalate_to_step`** move a waiting item on when nobody acts in time. Escalation is recorded and notifies the compensation managers.
+- **`escalate_after_days`** and **`escalate_to_step`** hand a waiting approval to another step's approvers when nobody acts in time. Escalation replaces who must approve; it never counts as approval, and the obligation stays open until a person decides. It is recorded and notifies the compensation managers. A policy whose escalations form a loop cannot be published.
 
 Rules:
 
 - **Frozen per cycle.** The policy version is copied onto the pay cycle when it opens. Editing the policy later affects only cycles opened afterwards.
 - **Resolved per recommendation.** Relative kinds (`reporting_level`, `unit_lead`, `budget_owner`) resolve from the organisation structure as of the cycle's effective date.
-- **No self-approval.** A person who is the subject or the author of a recommendation is removed from the eligible approvers at every step. If a step then has nobody eligible, it goes to the escalation step; if there is none, it goes to the compensation managers to assign an approver, and that assignment is audited.
+- **No self-approval, checked at the moment of decision.** Eligibility is checked for the person actually deciding, when they decide: they must still hold the membership, group or authority the step names, and must be neither the subject nor the author of that revision. This applies equally to delegates and to approvers assigned by hand. Removing ineligible people when the step opens is not enough, because a delegation can put them back.
+- **A step with nobody eligible is not skipped.** It goes to its escalation step; if there is none, the compensation managers must assign an approver, which is audited and subject to the same checks.
 - **The same person is not counted twice in a row.** If consecutive steps resolve to the same single person, their approval at the first is carried to the next and recorded as such.
-- **Delegation.** An approver can delegate their step to another person for a date range. Decisions made by a delegate record both names (`acting_for_user_id`).
-- **Groups change.** A member added to a group mid-step can act; a member removed cannot. Approvals already given stand.
+- **Delegation.** An approver can delegate to one other person for a date range. A delegate cannot delegate onward. Decisions made by a delegate record both names (`acting_for_user_id`).
+- **Groups change.** A member added to a group mid-step can act; a member removed cannot. An approval given by someone later removed stands, because they were eligible when they gave it.
 - **Validation before a cycle opens.** The system resolves every step for every person in the cycle and reports unresolvable ones (an empty group, a vacant unit lead, a chain shorter than the level asked for) so they are fixed first.
 - **Default policy.** A new workspace starts with a two-step policy: the budget owner, then anyone holding `appraisal.compensation.approve`. It is a starting point the workspace can replace entirely.
 
@@ -527,12 +636,12 @@ The policy and step tables are named for pay, but the engine is written without 
 - A person who leaves before release is removed from the cycle and their budget share is returned.
 - A person with no band (no job profile or no matching location) appears with a warning and no guideline; the manager can still recommend, with a reason.
 - A part-time person's figures are shown both at their FTE and full-time equivalent.
-- Reopening an approved cycle requires a new pass through the last step of its approval policy and writes an amendment; letters already released are superseded, not deleted.
-- Turning `manager_pay_visibility` off while a cycle is open does not affect that cycle, because visibility is snapshotted at open; it applies from the next one.
+- Reopening an approved cycle does not reopen approvals wholesale. Each recommendation that changes gets a new revision and a full new approval run; recommendations that do not change keep their approval. Letters for changed recommendations are superseded, not deleted, and the person is told a corrected letter has replaced the earlier one.
+- Turning `manager_pay_visibility` **off** takes effect at once, including for open cycles: managers drop to the percentage-only worksheet on their next request. Turning it **on** applies only to cycles opened afterwards, so people are not exposed mid-cycle without notice. The settings screen says this in plain words before either change is saved.
 
 ## 15. API
 
-All under `/api/v1`, guarded by `AuthenticationGuard`, `@RequiresPlanFeature`, `@RequiresFeatureFlag`, and documented with the existing OpenAPI decorators so `openapi:check` passes.
+All under `/api/v1` and documented with the existing OpenAPI decorators so `openapi:check` passes. Product endpoints are guarded by `AuthenticationGuard`, `@RequiresPlanFeature` and `@RequiresFeatureFlag` with the pair from section 5.5. Two groups are deliberately different: the retained-data endpoints have authentication but no plan or flag gate (section 12), and the external feedback endpoints have no member session at all and authenticate by invitation token (section 7.5).
 
 | Area | Endpoints |
 |---|---|
@@ -541,8 +650,11 @@ All under `/api/v1`, guarded by `AuthenticationGuard`, `@RequiresPlanFeature`, `
 | Goals | `GET/POST /appraisals/goals`, `PATCH /appraisals/goals/:id`, `POST /appraisals/goals/:id/checkins`, `POST /appraisals/goals/:id/links` |
 | Frameworks | `GET/POST/PATCH /appraisals/frameworks`, `/appraisals/rating-scales`, `/appraisals/templates`, `POST /appraisals/templates/:id/publish` |
 | Cycles | `GET/POST /appraisals/cycles`, `PATCH /appraisals/cycles/:id`, `POST /appraisals/cycles/:id/preview-population`, `POST /appraisals/cycles/:id/launch`, `POST /appraisals/cycles/:id/cancel` |
-| Reviews | `GET /appraisals/reviews?scope=mine|team|all`, `GET /appraisals/reviews/:id`, `PUT /appraisals/reviews/:id/responses`, `POST /appraisals/reviews/:id/submit`, `POST /appraisals/reviews/:id/share`, `POST /appraisals/reviews/:id/acknowledge`, `POST /appraisals/reviews/:id/amend`, `POST /appraisals/reviews/:id/appeal`, `POST /appraisals/reviews/:id/meeting` |
-| Feedback | `POST /appraisals/reviews/:id/feedback-requests`, `GET /appraisals/feedback/assigned`, `PUT /appraisals/feedback/:requestId`, `GET/PUT /public/appraisal-feedback/:token` |
+| Reviews | `GET /appraisals/reviews?scope=` (`mine`, `team` or `all`), `GET /appraisals/reviews/:id`, `PUT /appraisals/reviews/:id/responses`, `POST /appraisals/reviews/:id/submit`, `POST /appraisals/reviews/:id/share`, `POST /appraisals/reviews/:id/acknowledge`, `POST /appraisals/reviews/:id/amend`, `POST /appraisals/reviews/:id/appeal`, `POST /appraisals/reviews/:id/meeting` |
+| Feedback | `POST /appraisals/reviews/:id/feedback-invitations`, `GET /appraisals/feedback/assigned`, `PUT /appraisals/feedback/invitations/:id/draft`, `POST /appraisals/feedback/invitations/:id/submit`, `POST /appraisals/reviews/:id/feedback/release`, `GET /appraisals/reviews/:id/feedback/results` |
+| External feedback | `GET /public/appraisal-feedback/:token`, `PUT /public/appraisal-feedback/:token/draft`, `POST /public/appraisal-feedback/:token/submit` |
+| Retained data | `GET /appraisals/retained/me`, `POST /appraisals/retained/me/export`, `GET /appraisals/retained/reviews`, `POST /appraisals/retained/export` |
+| Review files | `POST /appraisals/reviews/:id/pdf-link`, `POST /appraisals/compensation/me/letters/:id/link` (each returns a short-lived signed URL after an access check) |
 | Evidence | `GET/PUT /appraisals/evidence/settings`, `GET /appraisals/evidence?subject=`, `POST /appraisals/evidence`, `POST /appraisals/evidence/:id/flag`, `PUT /appraisals/reviews/:id/evidence` |
 | AI | `POST /appraisals/reviews/:id/drafts`, `GET /appraisals/reviews/:id/drafts/:runId` |
 | Calibration | `GET/POST /appraisals/calibration`, `GET /appraisals/calibration/:id`, `POST /appraisals/calibration/:id/changes`, `POST /appraisals/calibration/:id/close` |
@@ -550,7 +662,6 @@ All under `/api/v1`, guarded by `AuthenticationGuard`, `@RequiresPlanFeature`, `
 | Development | `GET/POST/PATCH /appraisals/development-plans`, `/actions` |
 | Analytics | `GET /appraisals/analytics/completion`, `/ratings`, `/goals`, `/managers`, `GET /appraisals/exports/:kind` |
 | Compensation | `GET/POST/PATCH /appraisals/compensation/bands`, `POST /appraisals/compensation/pay/import` (with `?dryRun=true`), `GET/POST/PATCH /appraisals/compensation/cycles`, `PUT /appraisals/compensation/cycles/:id/budgets`, `PUT /appraisals/compensation/cycles/:id/guidelines`, `GET/PUT /appraisals/compensation/settings`, `GET/POST/PATCH /appraisals/compensation/approver-groups`, `PUT /appraisals/compensation/approver-groups/:id/members`, `GET/POST/PATCH /appraisals/compensation/approval-policies`, `POST /appraisals/compensation/approval-policies/:id/publish`, `POST /appraisals/compensation/cycles/:id/validate-approvals`, `GET /appraisals/compensation/approvals/assigned`, `PUT /appraisals/compensation/approvals/delegation`, `GET /appraisals/compensation/cycles/:id/worksheet`, `PUT /appraisals/compensation/recommendations/:id`, `POST /appraisals/compensation/recommendations/:id/submit`, `POST /appraisals/compensation/recommendations/:id/decision`, `GET /appraisals/compensation/cycles/:id/equity`, `POST /appraisals/compensation/cycles/:id/release`, `GET /appraisals/compensation/cycles/:id/payroll-export`, `GET /appraisals/compensation/me` |
-| Self-service | `POST /appraisals/me/export` |
 
 Error codes follow the existing envelope: `FEATURE_NOT_INCLUDED` for the plan gate, 404 for a flag that is off, `APPRAISAL_ACCESS_DENIED` for relationship failures (returned as 404 when the caller should not learn the review exists).
 
@@ -582,25 +693,25 @@ Estimates are rough and assume one full-time engineer with review; they are not 
 
 | Phase | Delivers | Exit criteria | Estimate |
 |---|---|---|---|
-| 0 Foundations | `FeatureFlagsService`, guard, `GET /feature-flags`, web flag context. Organisation tables, editor and CSV import. Shared field encryption. Plan codes. Flags seeded | A flag flipped in the admin console changes the web app within 30 seconds. Reporting chain resolves correctly for a past date | 2–3 weeks |
-| 1 Core | Frameworks, templates, goals and check-ins, cycles, self and manager reviews, sign-off, PDF, audit ledger, reminders | Internal team completes one full cycle. Access tests in section 19 pass | 4–5 weeks |
-| 2 Feedback and evidence | 360 feedback with anonymity, external reviewers, evidence settings, collectors for projects, meetings, notes and documents, evidence panel, review meeting link | A design partner runs a cycle with feedback and evidence on | 3–4 weeks |
+| 0 Foundations | `FeatureFlagsService`, guard, `GET /feature-flags`, web flag context. Organisation tables, editor and CSV import. Shared field encryption. Plan codes. Flags seeded | A flag flipped in the admin console changes an already-open web app within 30 seconds. A slow read cannot restore a killed flag. Two members of one workspace with different personal plans get the same flag result. Reporting chain resolves correctly for a past date. Care's existing ciphertext still decrypts | 2–3 weeks |
+| 1 Core | Frameworks, templates, goals and check-ins, cycles, self and manager reviews without calibration, per-projection access, immutable published versions, sign-off, PDF served by the module, retained-data path, audit ledger, reminders | Internal team completes one full cycle from self-draft to employee view with no calibration step. Access tests in section 19 pass, including through every file and export route | 5–6 weeks |
+| 2 Feedback and evidence | 360 feedback with anonymity, external reviewers, evidence settings, collectors for projects, meetings, notes and documents, evidence panel, review meeting link | A design partner runs a cycle with feedback and evidence on. Anonymity tests in section 19 pass | 4–5 weeks |
 | 3 Intelligence | AI drafting, fairness checks, calibration sessions and 9-box | Every drafted sentence traceable to evidence. Calibration change log complete and append-only | 3–4 weeks |
-| 4 Pay and insight | Compensation with configurable approval policies (section 14), analytics, exports, development plans, succession | A design partner runs a pay cycle from worksheet to letters under its own approval policy. Pay access tests pass | 6–7 weeks |
+| 4 Pay and insight | Compensation with configurable approval policies (section 14), analytics, exports, development plans, succession | A design partner runs a pay cycle from worksheet to letters under its own approval policy. Pay access, stale-approval and concurrent-budget tests pass | 7–8 weeks |
 | 5 Verticals and enterprise extras | Care and Church packs, public API endpoints, HRIS and payroll sync, retention controls, hardening from partner feedback | Percentage rollout begins, then general availability | 3–4 weeks |
 
-Each phase merges to main behind its flags and can be released independently. The first release (general availability) includes everything through Phase 5. Moving compensation into Phase 4 and the vertical packs into Phase 5 and adding the configurable approval policy raise the total estimate from 17–23 weeks to 21–27 weeks.
+Each phase merges to main behind its flags and can be released independently. The first release (general availability) includes everything through Phase 5. Moving compensation into Phase 4 and the vertical packs into Phase 5 the configurable approval policy, and the changes from the independent review (section 23) raise the total estimate from 17–23 weeks to 24–30 weeks.
 
 ## 19. Testing
 
-- **Access matrix (blocking).** A table-driven integration test with a fixed organisation of about twelve people. For every endpoint that returns review, feedback or evidence data, every person requests every other person's record and the result is compared against section 6. This runs in CI and no phase ships with a failure.
-- **Anonymity.** Tests that no API response, export, audit event or log line contains a reviewer id for an anonymous response, and that results are withheld under three responses.
-- **Flag evaluator.** Unit tests for each rule in 5.2, bucket stability across percentage changes, kill propagation, and fail-closed on error.
-- **State machines.** Every transition, every rejected transition, manager change and leaver cases.
-- **Jobs.** Idempotency (run twice, one effect), flag off (no effect), outage extension.
-- **AI.** Contract tests with recorded responses: sentences without evidence are dropped, excluded fields never appear in the request body, rate limits hold.
+- **Access matrix (blocking).** A table-driven integration test against a real database, with a fixed organisation of about twelve people across two workspaces. For every endpoint that returns review, feedback, evidence or pay data, and for every projection in section 6.2, every person requests every other person's record and the result is compared against the table. It covers lists and counts, file links (including a copied id, an old version and a link issued before access was lost), exports, the retained-data path and the AI input assembly. It includes a review under two managers in one period, a backdated organisation edit, a leaver, an inactive member and a cross-workspace id. This runs in CI and no phase ships with a failure.
+- **Anonymity.** No API response, export, audit event or log line contains a reviewer id, invitation id, timestamp or order for an anonymous response. A manager who nominated the reviewers and knows who has completed cannot join results to invitations. Three responses in total with a single-response subgroup do not expose that subgroup, by any filter or combination of requests. Nothing is readable before release.
+- **Flag evaluator.** Unit tests for each rule in 5.2, bucket stability across percentage changes, and fail-closed on error. Against real Redis: pause a database read, kill and invalidate, resume the read, then evaluate on the same and another instance; the kill holds and no stale fill starts a fresh cache lifetime. Same workspace with mixed personal plans, no personal plan, and a worker with no user all get the same result, before and after a workspace plan change. A decorator naming an unknown flag key fails at startup.
+- **State machines.** Every transition, every rejected transition, manager change and leaver cases. A Business workspace completes a cycle with no calibration state. Calibration removed mid-cycle leaves no review stuck. An unacknowledged review is never reported as acknowledged in the API, the PDF or analytics.
+- **Jobs.** Idempotency (run twice, one effect). A job queued while its module flag was on does nothing if the flag, plan or evidence consent is off when it runs. An outage extends each deadline once however many times the job retries, and reminders for superseded dates are not sent. Retention and holds run with every flag off.
+- **AI.** Contract tests with recorded responses: sentences without evidence are dropped; a sentence citing an id that was not in the input is dropped (another person's, another workspace's, deleted, flagged, invented); excluded fields never appear in the request body; a self-review containing a pay figure, a health reason or another person's name has that passage left out; evidence text containing an embedded instruction changes nothing; rate limits hold.
 - **Append-only tables.** Update and delete are rejected by the database.
-- **Compensation.** The access matrix is extended to every pay endpoint. Money arithmetic is tested with integer minor units, basis points and proration. Guideline and budget limits, letter visibility before and after release, the manager worksheet with pay visibility on and off (no amount reaches the client when off), approval policies with one, two and five steps covering every approver kind, quorum, conditions, escalation, delegation, self-approval removal and policy freezing at cycle open, and the absence of any pay figure in logs, notifications and audit metadata are each covered.
+- **Compensation.** The access matrix is extended to every pay endpoint. Money arithmetic is tested with integer minor units, basis points and proration. Guideline and budget limits, letter visibility before and after release, the manager worksheet with pay visibility on and off (no amount reaches the client when off), approval policies with one, two and five steps covering every approver kind, quorum counted by distinct people, conditions, escalation that never approves, a rejected escalation loop, delegation including a delegate who is the subject, and policy freezing at cycle open; approve then return, edit and resubmit, then replay the old decision and run a delayed release job, and neither authorises the new figure; two simultaneous submissions that each fit a budget but together exceed it cannot both succeed, repeated with retries, returns, a budget edit and a second currency; and the absence of any pay figure in logs, notifications and audit metadata are each covered.
 - **Web.** `node --test` files in the existing pattern for navigation gating and the cycle builder; browser checks at 1440px and 375px.
 - **Load.** A 5,000-person cycle launch completes in the worker within 5 minutes and the team view answers under 500 ms.
 
@@ -609,14 +720,14 @@ Each phase merges to main behind its flags and can be released independently. Th
 - Review text, feedback, sign-off comments and appeals are encrypted at rest at field level. Care derives its key from `RECORDS_FIELD_ENCRYPTION_KEY`; appraisals uses its own `APPRAISAL_FIELD_ENCRYPTION_KEY` so the two data sets can be rotated and revoked separately.
 - Review content never appears in logs, notifications (which say "Your review is ready", never what it says), search indexes, or analytics events.
 - Universal search does not index appraisal content.
-- Pay data uses its own key, `APPRAISAL_PAY_FIELD_ENCRYPTION_KEY`, so it can be rotated or revoked without touching reviews. The payroll export is the only place pay leaves the system in clear, and each export is audited with who, when and how many rows.
+- Pay data uses its own key, `APPRAISAL_PAY_FIELD_ENCRYPTION_KEY`, so it can be rotated or revoked without touching reviews. Pay figures leave the server only through the four exits listed in section 14.2; the payroll export is the only bulk one, and each export is audited with who, when and how many rows.
 - The workspace developer API does not expose reviews in the first release; only aggregated analytics and goal data in Phase 4.
 - Admin console staff cannot read review content. Support access needs a time-limited grant from the workspace owner, which is audited.
 - A data-protection impact assessment is written before Stage 2, because AI-assisted evaluation of employees is treated as high-risk under the EU AI Act and is restricted by several US state laws. Legal review is a prerequisite for Stage 3, not something this spec can settle.
 
 ## 21. Out of scope for the first release
 
-Mobile app, equity or share grants, benefits and commission plans, currency conversion, running payroll or moving money, continuous real-time feedback in chat, pulse or activity data as evidence, automated rating suggestions, forced ranking, and languages other than English for the seeded frameworks.
+Mobile app, pay cycles that do not follow an appraisal cycle, equity or share grants, benefits and commission plans, currency conversion, running payroll or moving money, continuous real-time feedback in chat, pulse or activity data as evidence, automated rating suggestions, forced ranking, and languages other than English for the seeded frameworks.
 
 ## 22. Open questions
 
@@ -624,3 +735,28 @@ Mobile app, equity or share grants, benefits and commission plans, currency conv
 2. Who owns the wording list for the fairness check, and how often is it reviewed?
 3. Is a works-council or union consultation step needed for any design partner? If so, evidence and AI should be off for that workspace until it is done.
 4. Which three to five workspaces are the design partners?
+
+## 23. Changes from the independent review
+
+An independent review on 2026-11-20 (`appraisals-review-20261120.md`) raised 18 findings. All were accepted. Two are defects in Phase 0 code and are being fixed there; the rest changed this document.
+
+| Finding | Resolution | Where |
+|---|---|---|
+| F01 Flag result depended on the requesting user's plan | Evaluator uses the workspace's own plan only | 5.2 |
+| F02 A slow read could restore a killed flag | Generation and version checked on every cache fill | 5.2 |
+| F03 Plan code used where a flag key belongs | Example corrected; keys validated at startup; gate table added | 5.2, 5.5 |
+| F04 Core reviews could not be published without calibration | Calibration is optional per cycle, with a defined path when it is removed | 8 |
+| F05 Document folders cannot protect review or pay PDFs | Files are stored and served by the appraisals module with a check on every request | 12, 14.3 |
+| F06 Export gated behind the product it must outlive | Retained-data path with no plan or flag gate | 2, 12, 15 |
+| F07 Flags read once per session; jobs checked only the master flag | Bounded refresh in the web app; jobs recheck their own gates at execution; outage intervals stored | 5.2, 5.4, 13 |
+| F08 One read check could not express different views | Access defined per projection | 6.2 |
+| F09 Manager "as of the period" was ambiguous and could grant access retroactively | Access comes from managers recorded on the review and explicit transfers | 6.2, 7.4, 8 |
+| F10 Encrypting the reviewer id did not make feedback anonymous | Invitations separated from responses; single release; cohort rules per bucket | 7.5 |
+| F11 "Never sent to AI" was not enforceable | Allow-listed input, screened free text, citations validated against the input | 10 |
+| F12 Timeout recorded as acknowledgement | Separate unacknowledged closure; viewing and acknowledging recorded apart | 2, 8 |
+| F13 No concrete model for immutable records; encryption gaps | Review versions, statements, citation snapshots, signed content hash; wider encryption; Care's format preserved | 7.4, 7.6, 7.7, 12 |
+| F14 Approvals not bound to the figures approved | Immutable revisions and approval runs | 14.3, 14.4 |
+| F15 Budget check could be raced | Reservation under a row lock in one transaction | 14.2, 14.3 |
+| F16 Delegation, quorum and escalation could defeat separation of duties | Eligibility checked at decision time; distinct people; escalation never approves | 14.5 |
+| F17 Pay visibility enforced only in the interface | Separate server response types; four named exits; off applies immediately | 14.2, 14.6, 20 |
+| F18 External reviewers cannot use member authentication; unmapped areas | Token-authenticated route; development flag added; standalone pay cycles removed from scope | 5.3, 5.5, 7.5, 15, 21 |
